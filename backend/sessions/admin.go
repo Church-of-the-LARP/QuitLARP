@@ -10,7 +10,7 @@ func (m *Manager) AdminSnapshot() []*Session {
 // AdminAbandon ends a live session by its opaque session ID.
 func (m *Manager) AdminAbandon(id string) error {
 	for _, session := range m.snapshot() {
-		if session.ID == id {
+		if session.View().ID == id {
 			return m.Abandon(session)
 		}
 	}

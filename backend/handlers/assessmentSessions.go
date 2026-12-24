@@ -29,8 +29,9 @@ type solveSessionBody struct {
 	TaskFile         string `json:"taskFile" doc:"Path of the task file within the repository"`
 	FileName         string `json:"fileName" doc:"Name of the task file for display"`
 	Content          string `json:"content" doc:"Current contents of the task file"`
-	Deadline         string `json:"deadline" doc:"When the session ends, RFC 3339"`
-	Status           string `json:"status" doc:"Session status"`
+	Deadline         string `json:"deadline" doc:"When the session ends, RFC 3339; empty while the environment is still building"`
+	Status           string `json:"status" doc:"Session status: building, running or failed"`
+	Error            string `json:"error,omitempty" doc:"Why the environment could not be prepared, when status is failed"`
 	TimeLimitMinutes *int   `json:"timeLimitMinutes" doc:"Assessment time limit, null when unlimited"`
 }
 
@@ -84,7 +85,7 @@ func (h *Handlers) registerAssessmentSessions(api huma.API) {
 		Method:      http.MethodPost,
 		Path:        "/api/v1/assessments/{id}/sessions",
 		Summary:     "Start solving an assessment",
-		Description: "Requires authentication. Builds the assessment environment when needed, starts one sandboxed container for this user and returns the task file. Calling it again returns the running session.",
+		Description: "Requires authentication. Returns the caller's session immediately, building the assessment environment in the background when needed: the first build can take minutes, so the response reports status \"building\" and the client polls GET /api/v1/assessments/{id}/sessions/current until it is \"running\" or \"failed\". Calling it again returns the existing session or retries a failed build.",
 	}, func(ctx context.Context, input *assessmentIDInput) (*SolveSessionOutput, error) {
 		u, err := h.requireUser(ctx)
 		if err != nil {
@@ -103,7 +104,7 @@ func (h *Handlers) registerAssessmentSessions(api huma.API) {
 		Method:      http.MethodGet,
 		Path:        "/api/v1/assessments/{id}/sessions/current",
 		Summary:     "Get the running solving session",
-		Description: "Requires authentication. Returns the caller's running session for the assessment, or 404 when none is running.",
+		Description: "Requires authentication. Returns the caller's session for the assessment with its status: building while the environment is prepared, running when it is ready, failed when the build could not complete. Returns 404 when the caller has no session.",
 	}, func(ctx context.Context, input *assessmentIDInput) (*SolveSessionOutput, error) {
 		u, err := h.requireUser(ctx)
 		if err != nil {
@@ -200,7 +201,7 @@ func (h *Handlers) registerAssessmentSessions(api huma.API) {
 		Method:      http.MethodDelete,
 		Path:        "/api/v1/assessments/{id}/sessions/current",
 		Summary:     "End the solving session",
-		Description: "Requires authentication. Ends the caller's session and removes its container without persisting anything. Ending a session that is not running is a no-op.",
+		Description: "Requires authentication. Ends the caller's session and removes its container without persisting anything. Ending a session while its environment is still building cancels the build.",
 	}, func(ctx context.Context, input *assessmentIDInput) (*struct{}, error) {
 		u, err := h.requireUser(ctx)
 		if err != nil {
@@ -210,8 +211,9 @@ func (h *Handlers) registerAssessmentSessions(api huma.API) {
 		if !ok {
 			return nil, nil
 		}
+		id := session.View().ID
 		if err := h.sessions.Abandon(session); err != nil {
-			log.Printf("abandon session %s: %v", session.ID, err)
+			log.Printf("abandon session %s: %v", id, err)
 		}
 		return nil, nil
 	})
@@ -324,21 +326,28 @@ type patchMySolutionInput struct {
 }
 
 func solveSessionOutput(session *sessions.Session) *SolveSessionOutput {
+	view := session.View()
 	resp := &SolveSessionOutput{}
-	resp.Body.Session = solveSessionBody{
-		AssessmentID: session.AssessmentID,
-		ChapterID:    session.ChapterID,
-		ChapterTitle: session.ChapterTitle,
-		TaskFile:     session.TaskFile,
-		FileName:     path.Base(session.TaskFile),
-		Content:      session.Content,
-		Deadline:     session.Deadline.UTC().Format(time.RFC3339),
-		Status:       "running",
+	body := solveSessionBody{
+		AssessmentID: view.AssessmentID,
+		ChapterID:    view.ChapterID,
+		ChapterTitle: view.ChapterTitle,
+		TaskFile:     view.TaskFile,
+		Content:      view.Content,
+		Status:       view.State,
+		Error:        view.BuildErr,
 	}
-	if session.TimeLimit > 0 {
-		limit := session.TimeLimit
-		resp.Body.Session.TimeLimitMinutes = &limit
+	if view.TaskFile != "" {
+		body.FileName = path.Base(view.TaskFile)
 	}
+	if !view.Deadline.IsZero() {
+		body.Deadline = view.Deadline.UTC().Format(time.RFC3339)
+	}
+	if view.TimeLimit > 0 {
+		limit := view.TimeLimit
+		body.TimeLimitMinutes = &limit
+	}
+	resp.Body.Session = body
 	return resp
 }
 
@@ -369,6 +378,8 @@ func sessionError(err error) error {
 		return huma.NewError(http.StatusConflict, "the assessment repository has not been pushed to yet")
 	case errors.Is(err, sessions.ErrSessionGone):
 		return huma.NewError(http.StatusGone, "the solving session has ended; start a new one")
+	case errors.Is(err, sessions.ErrSessionBuilding):
+		return huma.NewError(http.StatusConflict, "the environment is still being prepared; poll the session until it is running")
 	case errors.Is(err, sessions.ErrFileTooLarge):
 		return huma.NewError(http.StatusUnprocessableEntity, "the file is larger than the editor allows")
 	case errors.Is(err, sessions.ErrTaskFileOnly):

@@ -63,15 +63,14 @@ func NewManager(cfg *config.Config, sup *supervisor.Supervisor, db *sqlx.DB) *Ma
 	}
 }
 
-// Start returns the user's running session for an assessment, creating the
-// environment and container on first use. The first call can take minutes
-// while the assessment image and harness are built; later calls are cheap.
+// Start returns the user's running session for an assessment, creating one in
+// the background when none exists. It returns immediately with a session in
+// the building state: the first build can take minutes, which is longer than
+// the proxies in front of the API are willing to wait. Callers poll Current
+// until the session is running or failed.
 func (m *Manager) Start(ctx context.Context, user models.User, assessmentID int64) (*Session, error) {
-	m.startMu.Lock()
-	defer m.startMu.Unlock()
-
-	if s, ok := m.Current(user.ID, assessmentID); ok {
-		return s, nil
+	if session, ok := m.Current(user.ID, assessmentID); ok && session.View().State != StateFailed {
+		return session, nil
 	}
 
 	detail, err := database.GetAssessmentDetail(ctx, m.db, assessmentID)
@@ -96,17 +95,68 @@ func (m *Manager) Start(ctx context.Context, user models.User, assessmentID int6
 		return nil, ErrNotSynced
 	}
 
+	m.startMu.Lock()
+	defer m.startMu.Unlock()
+	// Another request may have created the session while this one validated.
+	if session, ok := m.Current(user.ID, assessmentID); ok && session.View().State != StateFailed {
+		return session, nil
+	}
+
+	session := &Session{
+		UserID:          user.ID,
+		AssessmentID:    assessmentID,
+		AssessmentTitle: detail.Title,
+		Kind:            detail.Kind,
+		ChapterID:       chapter.ID,
+		ChapterTitle:    chapter.Title,
+		TimeLimit:       detail.TimeLimitMinutes,
+		CreatedAt:       time.Now(),
+		State:           StateBuilding,
+	}
+	m.mu.Lock()
+	m.live[sessionKey{user.ID, assessmentID}] = session
+	m.mu.Unlock()
+
+	go m.prepare(ctx, detail, sha, session)
+	log.Printf("sessions: preparing environment for user %d on assessment %d", user.ID, assessmentID)
+	return session, nil
+}
+
+// prepare builds the assessment environment and starts the session container
+// in the background, then flips the session to running. It deliberately
+// detaches from the caller's request context: the client that started the
+// build is gone long before it finishes, and its disconnect must not cancel
+// the work. The build timeout still applies.
+func (m *Manager) prepare(parent context.Context, detail models.Assessment, sha string, session *Session) {
+	assessmentID := detail.ID
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), m.cfg.AssessmentEnv.BuildTimeout)
+	defer cancel()
+	session.mu.Lock()
+	session.cancel = cancel
+	session.mu.Unlock()
+
 	env, err := m.builder.Build(ctx, assessmentID, m.assessmentRepoDir(assessmentID), sha)
 	if err != nil {
-		return nil, err
+		m.fail(session, fmt.Errorf("build the environment: %w", err))
+		return
+	}
+	chapter, ok := firstRunnableChapter(detail.Chapters)
+	if !ok {
+		m.fail(session, ErrNotRunnable)
+		return
 	}
 	chapterDir := chapterDirPath(chapter)
 	build, ok := env.chapter(chapterDir)
 	if !ok {
-		return nil, fmt.Errorf("%w: chapter %s is missing from the built environment", ErrNotRunnable, chapterDir)
+		m.fail(session, fmt.Errorf("%w: chapter %s is missing from the built environment", ErrNotRunnable, chapterDir))
+		return
 	}
-	taskFile := path.Join(chapterDir, build.Task)
+	// The session may have been abandoned while the image was building.
+	if !m.isLive(session) {
+		return
+	}
 
+	taskFile := path.Join(chapterDir, build.Task)
 	sessionID := randomHex(16)
 	spec := supervisor.ContainerSpec{
 		Runtime:         "runsc",
@@ -119,62 +169,98 @@ func (m *Manager) Start(ctx context.Context, user models.User, assessmentID int6
 		Labels: map[string]string{
 			sessionLabelRole:        sessionRole,
 			"codingtest.assessment": strconv.FormatInt(assessmentID, 10),
-			"codingtest.user":       strconv.FormatInt(user.ID, 10),
+			"codingtest.user":       strconv.FormatInt(session.UserID, 10),
 			"codingtest.session":    sessionID,
 		},
 	}
 	if err := m.sup.CreateContainer(env.Image, sessionID, spec); err != nil {
-		return nil, err
+		m.fail(session, err)
+		return
 	}
 	if err := m.sup.StartContainer(sessionID); err != nil {
 		m.sup.RemoveContainer(sessionID)
-		return nil, err
-	}
-
-	session := &Session{
-		ID:              sessionID,
-		UserID:          user.ID,
-		AssessmentID:    assessmentID,
-		AssessmentTitle: detail.Title,
-		Kind:            detail.Kind,
-		ChapterID:       chapter.ID,
-		ChapterTitle:    chapter.Title,
-		ChapterDir:      chapterDir,
-		TaskFile:        taskFile,
-		TimeLimit:       detail.TimeLimitMinutes,
-		Deadline:        time.Now().Add(m.sessionTTL(detail.TimeLimitMinutes)),
-		CreatedAt:       time.Now(),
-		specs:           build.Specs,
+		m.fail(session, err)
+		return
 	}
 	content, err := m.sup.ReadFile(sessionID, "/workspace/"+taskFile)
 	if err != nil {
-		m.discard(session)
-		return nil, fmt.Errorf("read the task file from the environment: %w", err)
+		m.sup.RemoveContainer(sessionID)
+		m.fail(session, fmt.Errorf("read the task file from the environment: %w", err))
+		return
 	}
-	session.Content = string(content)
 
-	m.mu.Lock()
-	m.live[sessionKey{user.ID, assessmentID}] = session
-	m.mu.Unlock()
+	session.mu.Lock()
+	session.ID = sessionID
+	session.ChapterID = chapter.ID
+	session.ChapterTitle = chapter.Title
+	session.ChapterDir = chapterDir
+	session.TaskFile = taskFile
+	session.TimeLimit = detail.TimeLimitMinutes
+	session.Deadline = time.Now().Add(m.sessionTTL(detail.TimeLimitMinutes))
+	session.Content = string(content)
+	session.specs = build.Specs
+	session.State = StateRunning
+	session.BuildErr = ""
+	session.cancel = nil
+	session.mu.Unlock()
+
+	// Abandoned while the container was coming up.
+	if !m.isLive(session) {
+		m.sup.RemoveContainer(sessionID)
+		return
+	}
 	log.Printf("sessions: started %s for user %d on assessment %d (%s, deadline %s)",
-		sessionID, user.ID, assessmentID, env.Image, session.Deadline.Format(time.RFC3339))
-	return session, nil
+		sessionID, session.UserID, assessmentID, env.Image, time.Now().Add(m.sessionTTL(detail.TimeLimitMinutes)).Format(time.RFC3339))
 }
 
-// Current returns the user's live session for an assessment. Expired
-// sessions are ended here so callers never see a dead one.
+// fail records why a background build could not produce a session. A build
+// canceled on purpose (the user abandoned the session) is not an error.
+func (m *Manager) fail(session *Session, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	log.Printf("sessions: environment for assessment %d failed: %v", session.AssessmentID, err)
+	session.mu.Lock()
+	session.State = StateFailed
+	session.BuildErr = err.Error()
+	session.mu.Unlock()
+}
+
+// isLive reports whether the session is still the one tracked for its user.
+func (m *Manager) isLive(session *Session) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.live[sessionKey{session.UserID, session.AssessmentID}] == session
+}
+
+// Current returns the user's live session for an assessment. A session that
+// has not started building its container yet has no deadline; only running
+// sessions expire here, so callers never see a dead one.
 func (m *Manager) Current(userID, assessmentID int64) (*Session, bool) {
 	key := sessionKey{userID, assessmentID}
 	m.mu.Lock()
 	session, ok := m.live[key]
-	if ok && time.Now().After(session.Deadline) {
+	m.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+
+	session.mu.Lock()
+	running := session.State == StateRunning
+	deadline := session.Deadline
+	session.mu.Unlock()
+	if running && time.Now().After(deadline) {
+		m.mu.Lock()
+		if m.live[key] != session {
+			m.mu.Unlock()
+			return nil, false
+		}
 		delete(m.live, key)
 		m.mu.Unlock()
 		go m.discard(session)
 		return nil, false
 	}
-	m.mu.Unlock()
-	return session, ok
+	return session, true
 }
 
 // WriteFile writes the editor contents into the session's task file.
@@ -270,10 +356,14 @@ func (m *Manager) Submit(ctx context.Context, user models.User, session *Session
 	return solution, nil
 }
 
-// Abandon ends a session without persisting anything.
+// Abandon ends a session without persisting anything. A session whose build
+// is still running is canceled.
 func (m *Manager) Abandon(session *Session) error {
+	key := sessionKey{session.UserID, session.AssessmentID}
 	m.mu.Lock()
-	delete(m.live, sessionKey{session.UserID, session.AssessmentID})
+	if m.live[key] == session {
+		delete(m.live, key)
+	}
 	m.mu.Unlock()
 	return m.discard(session)
 }
@@ -290,11 +380,17 @@ func (m *Manager) Janitor(ctx context.Context) {
 		case <-ticker.C:
 			now := time.Now()
 			for _, session := range m.snapshot() {
-				if now.After(session.Deadline) {
-					log.Printf("sessions: session %s passed its deadline", session.ID)
-					if err := m.Abandon(session); err != nil {
-						log.Printf("sessions: end expired session %s: %v", session.ID, err)
-					}
+				session.mu.Lock()
+				running := session.State == StateRunning
+				deadline := session.Deadline
+				id := session.ID
+				session.mu.Unlock()
+				if !running || !now.After(deadline) {
+					continue
+				}
+				log.Printf("sessions: session %s passed its deadline", id)
+				if err := m.Abandon(session); err != nil {
+					log.Printf("sessions: end expired session %s: %v", id, err)
 				}
 			}
 		}
@@ -318,19 +414,39 @@ func (m *Manager) CleanupOrphans(ctx context.Context) {
 	}
 }
 
-// checkAlive rejects work on a session that passed its deadline.
+// checkAlive rejects work on a session that is still building, failed, or
+// passed its deadline. Callers hold the session lock.
 func (m *Manager) checkAlive(session *Session) error {
+	switch session.State {
+	case StateBuilding:
+		return ErrSessionBuilding
+	case StateFailed:
+		return ErrSessionGone
+	}
 	if time.Now().After(session.Deadline) {
 		return ErrSessionGone
 	}
 	return nil
 }
 
-// discard kills the container and forgets the session; callers have already
-// removed it from the map.
+// discard cancels a pending build and kills the container of a running
+// session; callers have already removed it from the map.
 func (m *Manager) discard(session *Session) error {
-	if err := m.sup.RemoveContainer(session.ID); err != nil {
-		log.Printf("sessions: remove container of session %s: %v", session.ID, err)
+	session.mu.Lock()
+	id := session.ID
+	state := session.State
+	cancel := session.cancel
+	session.cancel = nil
+	session.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if id == "" || state != StateRunning {
+		return nil
+	}
+	if err := m.sup.RemoveContainer(id); err != nil {
+		log.Printf("sessions: remove container of session %s: %v", id, err)
 		return err
 	}
 	return nil

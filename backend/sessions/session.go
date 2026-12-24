@@ -5,6 +5,7 @@
 package sessions
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"time"
@@ -20,13 +21,14 @@ const maxFileBytes = 512 << 10
 
 // Errors the handlers map to HTTP statuses.
 var (
-	ErrUnsupported    = errors.New("this assessment kind is not supported yet")
-	ErrNotRunnable    = errors.New("this assessment has no solvable chapter")
-	ErrNotSynced      = errors.New("the assessment repository has not been pushed to yet")
-	ErrSessionGone    = errors.New("the solving session is no longer running")
-	ErrTaskFileOnly   = errors.New("only the declared task file can be written")
-	ErrFileTooLarge   = errors.New("the file is larger than the editor allows")
-	ErrAssessmentGone = errors.New("the assessment no longer exists")
+	ErrUnsupported     = errors.New("this assessment kind is not supported yet")
+	ErrNotRunnable     = errors.New("this assessment has no solvable chapter")
+	ErrNotSynced       = errors.New("the assessment repository has not been pushed to yet")
+	ErrSessionGone     = errors.New("the solving session is no longer running")
+	ErrSessionBuilding = errors.New("the solving environment is still being prepared")
+	ErrTaskFileOnly    = errors.New("only the declared task file can be written")
+	ErrFileTooLarge    = errors.New("the file is larger than the editor allows")
+	ErrAssessmentGone  = errors.New("the assessment no longer exists")
 )
 
 // SpecRun is one check bundle of a chapter: the compiled harness executable
@@ -36,6 +38,14 @@ type SpecRun struct {
 	Exe     string `json:"exe"`     // compiled executable, slash path from the repository root
 	WorkDir string `json:"workDir"` // directory the executable runs in, slash path from the repository root
 }
+
+// Session states. A session starts building, becomes running once its
+// container answers, and stays failed long enough for a client to read why.
+const (
+	StateBuilding = "building"
+	StateRunning  = "running"
+	StateFailed   = "failed"
+)
 
 // Session is one live solving environment.
 type Session struct {
@@ -51,11 +61,58 @@ type Session struct {
 	TimeLimit       int    // assessment limit in minutes, zero when unlimited
 	Deadline        time.Time
 	CreatedAt       time.Time
+	State           string
+	BuildErr        string
 
 	Content string
 
-	specs []SpecRun
-	mu    sync.Mutex
+	specs  []SpecRun
+	cancel context.CancelFunc
+	mu     sync.Mutex
+}
+
+// View is a consistent copy of a session's client-visible fields. Callers
+// outside the package must not read the session directly: the background
+// build writes these fields while requests are being served.
+type View struct {
+	ID              string
+	UserID          int64
+	AssessmentID    int64
+	AssessmentTitle string
+	Kind            string
+	ChapterID       int64
+	ChapterTitle    string
+	ChapterDir      string
+	TaskFile        string
+	TimeLimit       int
+	Deadline        time.Time
+	CreatedAt       time.Time
+	Content         string
+	State           string
+	BuildErr        string
+}
+
+// View snapshots the session for rendering.
+func (s *Session) View() View {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return View{
+		ID:              s.ID,
+		UserID:          s.UserID,
+		AssessmentID:    s.AssessmentID,
+		AssessmentTitle: s.AssessmentTitle,
+		Kind:            s.Kind,
+		ChapterID:       s.ChapterID,
+		ChapterTitle:    s.ChapterTitle,
+		ChapterDir:      s.ChapterDir,
+		TaskFile:        s.TaskFile,
+		TimeLimit:       s.TimeLimit,
+		Deadline:        s.Deadline,
+		CreatedAt:       s.CreatedAt,
+		Content:         s.Content,
+		State:           s.State,
+		BuildErr:        s.BuildErr,
+	}
 }
 
 // TestResult is one check reported by the chapter harness.

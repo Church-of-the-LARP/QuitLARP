@@ -30,6 +30,7 @@ export type SolveSession = {
   content: string;
   deadline: string;
   status: string;
+  error?: string;
   timeLimitMinutes: number | null;
 };
 

@@ -59,6 +59,37 @@ const errorText = (err: unknown, fallback = "Something went wrong") => {
   return fallback;
 };
 
+// The backend builds a cold environment in the background; the client waits by
+// polling the session until it is running or failed. The cap only guards
+// against a stuck build; the backend enforces its own build timeout.
+const SESSION_POLL_INTERVAL_MS = 1500;
+const SESSION_READY_TIMEOUT_MS = 30 * 60 * 1000;
+
+const delay = (milliseconds: number) => {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  window.setTimeout(resolve, milliseconds);
+  return promise;
+};
+
+const waitForReady = async (
+  id: number,
+  session: SolveSession,
+  isActive: () => boolean,
+): Promise<SolveSession | null> => {
+  const deadline = Date.now() + SESSION_READY_TIMEOUT_MS;
+  let current = session;
+  while (current.status === "building") {
+    if (!isActive()) return null;
+    if (Date.now() > deadline) {
+      throw new Error("The environment is taking too long to build. Try again in a moment.");
+    }
+    await delay(SESSION_POLL_INTERVAL_MS);
+    if (!isActive()) return null;
+    current = await getCurrentSession(id);
+  }
+  return isActive() ? current : null;
+};
+
 export default function AssessmentSolveSingle() {
   const params = useParams();
   const id = Number(params.id);
@@ -103,36 +134,46 @@ export default function AssessmentSolveSingle() {
     return startRef.current;
   };
 
+  // Reflect a polled session in the page. A failed build lands in the idle
+  // state with its error so the Start button can retry.
+  const applySession = (next: SolveSession) => {
+    if (next.status === "failed") {
+      setSession(null);
+      setSessionState("idle");
+      setSessionError(
+        next.error || "Could not prepare the environment. Try starting again.",
+      );
+      return;
+    }
+    if (next.status !== "running") {
+      setSessionState("preparing");
+      return;
+    }
+    setSession(next);
+    setContent(next.content ?? "");
+    setSessionState("running");
+  };
+
   useEffect(() => {
     let active = true;
-
-    const applySession = (next: SolveSession) => {
-      setSession(next);
-      setContent(next.content ?? "");
-      setSessionState("running");
-    };
 
     const loadSession = async () => {
       setSessionState("preparing");
       setSessionError(null);
       try {
-        const current = await getCurrentSession(id);
-        if (active) applySession(current);
+        let current: SolveSession;
+        try {
+          current = await getCurrentSession(id);
+        } catch (err) {
+          if (!(err instanceof SolveApiError && err.status === 404)) throw err;
+          current = await startSessionOnce();
+        }
+        const ready = await waitForReady(id, current, () => active);
+        if (ready) applySession(ready);
       } catch (err) {
         if (!active) return;
-        if (err instanceof SolveApiError && err.status === 404) {
-          try {
-            const started = await startSessionOnce();
-            if (active && started) applySession(started);
-          } catch (startError) {
-            if (!active) return;
-            setSessionState("idle");
-            setSessionError(errorText(startError, "Could not start a session"));
-          }
-          return;
-        }
         setSessionState("idle");
-        setSessionError(errorText(err, "Could not load the session"));
+        setSessionError(errorText(err, "Could not start a session"));
       }
     };
 
@@ -344,14 +385,12 @@ export default function AssessmentSolveSingle() {
     setSessionState("preparing");
     try {
       const started = await startSessionOnce();
-      if (started) {
-        setSession(started);
-        setContent(started.content ?? "");
-        setResults(null);
-        setRaw("");
-        setTab("desc");
-        setSessionState("running");
-      }
+      const ready = await waitForReady(id, started, () => true);
+      if (ready === null) return;
+      setResults(null);
+      setRaw("");
+      setTab("desc");
+      applySession(ready);
     } catch (err) {
       setSessionState(session === null ? "idle" : "running");
       const message =

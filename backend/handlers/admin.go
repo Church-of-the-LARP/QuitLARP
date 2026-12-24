@@ -61,11 +61,16 @@ func (h *Handlers) registerAdmin(api huma.API) {
 		}
 		out := &AdminSessionsOutput{}
 		for _, session := range h.sessions.AdminSnapshot() {
+			view := session.View()
+			deadline := ""
+			if !view.Deadline.IsZero() {
+				deadline = view.Deadline.UTC().Format("2006-01-02T15:04:05Z07:00")
+			}
 			out.Body.Sessions = append(out.Body.Sessions, adminSession{
-				ID: session.ID, UserID: session.UserID, AssessmentID: session.AssessmentID,
-				AssessmentTitle: session.AssessmentTitle,
-				Deadline:        session.Deadline.UTC().Format("2006-01-02T15:04:05Z07:00"),
-				CreatedAt:       session.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
+				ID: view.ID, UserID: view.UserID, AssessmentID: view.AssessmentID,
+				AssessmentTitle: view.AssessmentTitle,
+				Deadline:        deadline,
+				CreatedAt:       view.CreatedAt.UTC().Format("2006-01-02T15:04:05Z07:00"),
 			})
 		}
 		return out, nil
